@@ -13,8 +13,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  # Detect a new upstream tag and commit the PKGBUILD bump. This job uses
+  # only plain shell steps (no Docker), so the frequent "nothing to do"
+  # scheduled runs no longer pull anything from Docker Hub.
+  update-pkgbuild:
     runs-on: ubuntu-latest
+    outputs:
+      # "true" when the PKGBUILD changed or a manual run asked for a deploy
+      deploy: ${{ steps.check.outputs.deploy }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,24 +51,29 @@ jobs:
           else
             echo "update=true" >> "$GITHUB_OUTPUT"
           fi
+          if [ "$CURRENT" != "$LATEST" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Bump PKGBUILD version
-        if: steps.check.outputs.update == 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.check.outputs.deploy == 'true'
         run: |
           set -e
           sed -i "s/^pkgver=.*/pkgver=${{ steps.latest.outputs.latest }}/" PKGBUILD
           sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
 
-      # Same fix as the other two packages: without committing the bump back
-      # to THIS repo, next run's check step keeps comparing against the old
-      # pkgver forever and "update" gets stuck on true permanently.
+      # Committing the bump back to THIS repo is required, otherwise the next
+      # run keeps comparing against the old pkgver forever and "update" gets
+      # stuck on true permanently.
       #
       # Guarded with a diff check rather than just the if:, because a manual
       # workflow_dispatch run with no real tag change still runs the bump
       # step above, but may produce zero changes -- in which case there's
       # nothing to commit and `git commit` would otherwise fail the job.
       - name: Commit version bump back to repo
-        if: steps.check.outputs.update == 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.check.outputs.deploy == 'true'
         run: |
           set -e
           git config user.name "github-actions[bot]"
@@ -75,8 +86,26 @@ jobs:
             git push
           fi
 
+  # The AUR action is a Docker action: GitHub builds its image (FROM
+  # archlinux:base, pulled from Docker Hub) while preparing the job, before
+  # any step -- including the `if:`-gated Deploy step -- can run. When it
+  # lived in the same job as the version check, every 6-hourly no-op run
+  # pulled from Docker Hub and could fail with "429 Too Many Requests"
+  # despite having nothing to deploy. Keeping it in a separate, gated job
+  # means Docker Hub is only touched when there is an actual deployment.
+  deploy:
+    needs: update-pkgbuild
+    if: needs.update-pkgbuild.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      # The bump commit was pushed by the previous job, so check out the
+      # current tip of the triggering ref rather than the run's original SHA.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
       - name: Deploy to AUR
-        if: steps.check.outputs.update == 'true' || github.event_name == 'workflow_dispatch'
         uses: KSXGitHub/github-actions-deploy-aur@v4.1.3
         with:
           pkgname: server-picker-x-git
