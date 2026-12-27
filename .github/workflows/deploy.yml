@@ -12,105 +12,200 @@ concurrency:
   group: deploy-to-aur
   cancel-in-progress: false
 
+env:
+  UPSTREAM_REPO: FN-FAL113/server-picker-x
+  AUR_PKG: server-picker-x-git
+
 jobs:
-  # Detect a new upstream tag and commit the PKGBUILD bump. This job uses
-  # only plain shell steps (no Docker), so the frequent "nothing to do"
-  # scheduled runs no longer pull anything from Docker Hub.
-  update-pkgbuild:
+  # Cheap check job: no Docker involved. The AUR's published PKGBUILD is the
+  # source of truth, so a failed deploy is retried on the next scheduled run.
+  check:
     runs-on: ubuntu-latest
     outputs:
-      # "true" when the PKGBUILD changed or a manual run asked for a deploy
-      deploy: ${{ steps.check.outputs.deploy }}
+      pkgver: ${{ steps.state.outputs.upstream_pkgver }}
+      new_pkgrel: ${{ steps.decide.outputs.new_pkgrel }}
+      deploy: ${{ steps.decide.outputs.deploy }}
+      version_changed: ${{ steps.decide.outputs.version_changed }}
+      content_changed: ${{ steps.decide.outputs.content_changed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch latest upstream tag
-        id: latest
+      - name: Gather upstream and AUR state
+        id: state
         run: |
-          set -e
-          LATEST_VER=$(git ls-remote --tags https://github.com/FN-FAL113/server-picker-x.git \
-            | awk -F/ '{print $3}' | grep -v '\^{}' | sed 's/^v//' | sort -V | tail -n1)
-          if [ -z "$LATEST_VER" ]; then
-            echo "Could not determine latest tag, aborting." >&2
+          set -euo pipefail
+
+          # This is a -git package: pkgver tracks the upstream default branch,
+          # not just release tags. Clone the refs (no blobs needed) and compute
+          # the same version pkgver() will produce at build time.
+          rm -rf "${RUNNER_TEMP}/upstream"
+          git clone -q --filter=blob:none --no-checkout \
+            "https://github.com/${UPSTREAM_REPO}.git" "${RUNNER_TEMP}/upstream"
+          upstream_pkgver=$(cd "${RUNNER_TEMP}/upstream" && \
+            { git describe --long --tags --abbrev=7 2>/dev/null || git rev-parse --short=7 HEAD; } \
+            | sed 's/^v//; s/\([^-]*-g\)/r\1/; s/-/./g')
+          if [[ ! "${upstream_pkgver}" =~ ^[0-9A-Za-z][0-9A-Za-z.+_~]*$ ]]; then
+            echo "Unsupported computed pkgver '${upstream_pkgver}'." >&2
             exit 1
           fi
-          echo "Latest found version is: $LATEST_VER"
-          echo "latest=$LATEST_VER" >> "$GITHUB_OUTPUT"
 
-      - name: Check if update is needed
-        id: check
+          icon_sha=$(sha256sum icon.png | awk '{print $1}')
+
+          # The AUR copy is the source of truth for what users currently get.
+          rm -rf "${RUNNER_TEMP}/aur-state"
+          git clone -q --depth 1 "https://aur.archlinux.org/${AUR_PKG}.git" \
+            "${RUNNER_TEMP}/aur-state"
+          aur_pkgbuild="${RUNNER_TEMP}/aur-state/PKGBUILD"
+          aur_version=$(sed -n 's/^pkgver=//p' "${aur_pkgbuild}" | head -n1)
+          aur_pkgrel=$(sed -n 's/^pkgrel=//p' "${aur_pkgbuild}" | head -n1)
+          mapfile -t aur_sums < <(awk '/^sha256sums=\(/{f=1} f{print} f&&/\)/{exit}' \
+            "${aur_pkgbuild}" | grep -oE "'[^']*'" | tr -d "'")
+
+          if [[ -z "${aur_version}" || -z "${aur_pkgrel}" ]]; then
+            echo "Could not read ${AUR_PKG} state from the AUR." >&2
+            exit 1
+          fi
+
+          {
+            echo "upstream_pkgver=${upstream_pkgver}"
+            echo "icon_sha=${icon_sha}"
+            echo "aur_version=${aur_version}"
+            echo "aur_pkgrel=${aur_pkgrel}"
+            echo "aur_icon_sha=${aur_sums[1]:-}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Upstream HEAD pkgver: ${upstream_pkgver}"
+          echo "AUR:                  ${aur_version}-${aur_pkgrel}"
+
+      - name: Decide whether a deploy is needed
+        id: decide
+        env:
+          UPSTREAM_PKGVER: ${{ steps.state.outputs.upstream_pkgver }}
+          ICON_SHA: ${{ steps.state.outputs.icon_sha }}
+          AUR_VERSION: ${{ steps.state.outputs.aur_version }}
+          AUR_PKGREL: ${{ steps.state.outputs.aur_pkgrel }}
+          AUR_ICON_SHA: ${{ steps.state.outputs.aur_icon_sha }}
         run: |
-          set -e
-          CURRENT=$(grep -Po '^pkgver=\K.*' PKGBUILD)
-          LATEST="${{ steps.latest.outputs.latest }}"
-          echo "current=$CURRENT"
-          echo "latest=$LATEST"
-          if [ "$CURRENT" = "$LATEST" ]; then
-            echo "update=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "update=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+
+          aur_pkgbuild="${RUNNER_TEMP}/aur-state/PKGBUILD"
+
+          normalize_pkgbuild() {
+            awk '
+              /^pkgver=/ { print "pkgver=NORMALIZED"; next }
+              /^pkgrel=/ { print "pkgrel=NORMALIZED"; next }
+              /^sha256sums=\(/ {
+                print "sha256sums=(NORMALIZED)"
+                if ($0 ~ /\)/) in_sums=0; else in_sums=1
+                next
+              }
+              in_sums { if ($0 ~ /\)/) in_sums=0; next }
+              { print }
+            ' "$1"
+          }
+
+          packaging_changed=false
+          if ! diff -q <(normalize_pkgbuild PKGBUILD) \
+                       <(normalize_pkgbuild "${aur_pkgbuild}") >/dev/null; then
+            packaging_changed=true
           fi
-          if [ "$CURRENT" != "$LATEST" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "deploy=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
+
+          version_changed=false
+          icon_changed=false
+          if [[ "${AUR_VERSION}" != "${UPSTREAM_PKGVER}" ]]; then
+            version_changed=true
           fi
+          if [[ "${AUR_ICON_SHA}" != "${ICON_SHA}" ]]; then
+            icon_changed=true
+          fi
+
+          content_changed=false
+          if [[ "${icon_changed}" == "true" || "${packaging_changed}" == "true" ]]; then
+            content_changed=true
+          fi
+
+          deploy=false
+          new_pkgrel="${AUR_PKGREL}"
+          if [[ "${version_changed}" == "true" ]]; then
+            deploy=true
+            new_pkgrel=1
+          elif [[ "${content_changed}" == "true" ]]; then
+            deploy=true
+            new_pkgrel=$((AUR_PKGREL + 1))
+            echo "Same pkgver but the icon or packaging changed; bumping pkgrel."
+          fi
+
+          # A manual dispatch is an explicit "deploy what is here now".
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            deploy=true
+          fi
+
+          {
+            echo "version_changed=${version_changed}"
+            echo "content_changed=${content_changed}"
+            echo "packaging_changed=${packaging_changed}"
+            echo "icon_changed=${icon_changed}"
+            echo "new_pkgrel=${new_pkgrel}"
+            echo "deploy=${deploy}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "version_changed=${version_changed} content_changed=${content_changed} packaging_changed=${packaging_changed} new_pkgrel=${new_pkgrel} deploy=${deploy}"
+
+  deploy:
+    needs: check
+    if: needs.check.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Bump PKGBUILD version
-        if: steps.check.outputs.deploy == 'true'
+        env:
+          PKGVER: ${{ needs.check.outputs.pkgver }}
+          PKGREL: ${{ needs.check.outputs.new_pkgrel }}
         run: |
-          set -e
-          sed -i "s/^pkgver=.*/pkgver=${{ steps.latest.outputs.latest }}/" PKGBUILD
-          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+          set -euo pipefail
+          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=${PKGREL}/" PKGBUILD
 
-      # Committing the bump back to THIS repo is required, otherwise the next
-      # run keeps comparing against the old pkgver forever and "update" gets
-      # stuck on true permanently.
-      #
-      # Guarded with a diff check rather than just the if:, because a manual
-      # workflow_dispatch run with no real tag change still runs the bump
-      # step above, but may produce zero changes -- in which case there's
-      # nothing to commit and `git commit` would otherwise fail the job.
+      # Committing the bump back to this repo keeps it in sync for humans. The
+      # next run reads the AUR, not this PKGBUILD, so a failed AUR push below
+      # still retries on the following schedule.
       - name: Commit version bump back to repo
-        if: steps.check.outputs.deploy == 'true'
+        env:
+          PKGVER: ${{ needs.check.outputs.pkgver }}
+          PKGREL: ${{ needs.check.outputs.new_pkgrel }}
         run: |
-          set -e
+          set -euo pipefail
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add PKGBUILD
           if git diff --staged --quiet; then
             echo "No PKGBUILD changes to commit."
           else
-            git commit -m "Bump pkgver to ${{ steps.latest.outputs.latest }}"
-            git push
+            git commit -m "Update PKGBUILD (pkgver ${PKGVER}, pkgrel ${PKGREL})"
+            git fetch origin main
+            git rebase FETCH_HEAD
+            git push origin HEAD:main
           fi
 
-  # The AUR action is a Docker action: GitHub builds its image (FROM
-  # archlinux:base, pulled from Docker Hub) while preparing the job, before
-  # any step -- including the `if:`-gated Deploy step -- can run. When it
-  # lived in the same job as the version check, every 6-hourly no-op run
-  # pulled from Docker Hub and could fail with "429 Too Many Requests"
-  # despite having nothing to deploy. Keeping it in a separate, gated job
-  # means Docker Hub is only touched when there is an actual deployment.
-  deploy:
-    needs: update-pkgbuild
-    if: needs.update-pkgbuild.outputs.deploy == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      # The bump commit was pushed by the previous job, so check out the
-      # current tip of the triggering ref rather than the run's original SHA.
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
-
       - name: Deploy to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@v4.1.3
+        # Vendored KSXGitHub/github-actions-deploy-aur@v4.1.3 whose image comes
+        # from ghcr.io instead of Docker Hub (Docker Hub 429s broke deploys).
+        uses: ./.github/actions/deploy-aur
         with:
           pkgname: server-picker-x-git
           pkgbuild: ./PKGBUILD
+          assets: |
+            icon.png
           updpkgsums: true
+          # updpkgsums clones the VCS source into a bare `server-picker-x/`
+          # directory in the AUR working tree. Because `assets` is set, the
+          # action stages with `git add --all`; remove the clone first so it is
+          # not committed to the AUR repository.
+          post_process: |
+            rm -rfv server-picker-x
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           commit_username: ${{ secrets.AUR_COMMIT_USERNAME }}
           commit_email: ${{ secrets.AUR_COMMIT_EMAIL }}
